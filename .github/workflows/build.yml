@@ -59,6 +59,7 @@ jobs:
           mkdir -p pkg
           cp -a module/. pkg/
           cp scripts/collect-logs.sh pkg/collect-logs.sh
+          cp scripts/collect-hooks-defend.sh pkg/collect-hooks-defend.sh
           cp kernel/opensesame.ko pkg/opensesame.ko
           # 计算占位 vermagic 值的偏移与长度写入 offset 文件,
           # 设备端 (busybox grep 无 -a/-b) 就不需要在二进制里做查找了
@@ -100,6 +101,7 @@ jobs:
           mkdir -p pkg/kos
           cp -a module/. pkg/
           cp scripts/collect-logs.sh pkg/collect-logs.sh
+          cp scripts/collect-hooks-defend.sh pkg/collect-hooks-defend.sh
           python3 - <<'EOF'
           import glob, zipfile, os, sys
           found = []

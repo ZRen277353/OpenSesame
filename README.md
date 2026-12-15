@@ -219,6 +219,22 @@ WebUI 和 `control.sh status` 会区分等待目标、目标已加载但未覆�
 不保存外部探针指针，因而不会自动调用 enable_kprobe 恢复；建议重启恢复。
 若厂商后续主动调用 enable_kprobe 重新启用，也不在此注册拦截机制的覆盖范围内。
 
+如果启动日志显示厂商从第一阶段 ramdisk 的 `/lib/modules/hooks_defend.ko` 加载，
+而常规采集包没有包含它，可以运行独立的厂商代码采集脚本：
+
+```sh
+su -c 'sh /sdcard/Download/collect-hooks-defend.sh'
+# 安装包内也包含同一脚本
+su -c 'sh /data/adb/modules/opensesame/collect-hooks-defend.sh'
+```
+
+脚本优先复制可读的 `hooks_defend.ko`；找不到时，只读导出**当前槽位**的 `vendor_boot`
+供电脑离线提取 ramdisk。它不刷写分区、不加载或卸载模块、不修改内核参数。
+输出 `/sdcard/Download/OpenSesame-vendor-*.tar.gz`（gzip 不可用时为 `.tar`），包含源路径、
+boot ID、当前观察器状态和校验和。镜像上限 256 MiB，复制前检查空间，复制后验证长度；
+槽位不明、当前槽位缺失或镜像头不符时停止，不会改选另一槽位。
+这份材料用于确认厂商的具体拦截机制，不代表当前模块已经关闭其检测。
+
 ## 演进历程: 这个模块是怎么一步步做出来的
 
 ### 第 0 步 · 问题与约束
