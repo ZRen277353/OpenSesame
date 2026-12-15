@@ -64,6 +64,8 @@ exec "{self.real_dd}" "$@"
         for name in ("insmod", "rmmod", "mount", "umount", "fastboot", "flash_image"):
             self.mock(name, f'echo {name} >> "$VENDOR_TEST_BAD_ACTIONS"; exit 99')
         source = (ROOT / "scripts/collect-hooks-defend.sh").read_text(encoding="utf-8")
+        # Keep fixture commands ahead of Linux /sbin/blockdev and Android tools.
+        source = re.sub(r'^PATH=.*$', 'PATH="$VENDOR_TEST_BIN:$PATH"', source, flags=re.M)
         source = re.sub(r'^MODULE_DIRS=.*$', f'MODULE_DIRS="{shell_path(self.modules)}"', source, flags=re.M)
         source = re.sub(r'^BLOCK_DIRS=.*$', f'BLOCK_DIRS="{shell_path(self.blocks)}"', source, flags=re.M)
         self.script = self.work / "collect.sh"
