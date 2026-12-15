@@ -76,6 +76,34 @@ class ModuleScriptsTest(unittest.TestCase):
                 result = self.observer_shell(values, target=target)
                 self.assertEqual(result.stdout.strip(), expected)
 
+    def test_late_results_work_without_early_observer_coverage(self):
+        defaults = {"hooks_defend": "Y", "hooks_defend_watching": "0",
+                    "hooks_defend_error": "-22", "hooks_defend_covered": "0",
+                    "hooks_defend_late_targets": "12", "hooks_defend_late_error": "0",
+                    "hooks_defend_late_ready": "1", "hooks_defend_late_disabled": "0"}
+        cases = [
+            ({"hooks_defend_late_disabled": "2"}, True, "late_requests_disabled"),
+            ({"hooks_defend_late_disabled": "2", "hooks_defend_late_error": "-28"}, True, "late_requests_disabled"),
+            ({}, True, "late_no_matches"),
+            ({"hooks_defend_late_error": "-95"}, True, "late_error"),
+            ({"hooks_defend_late_ready": "0"}, True, "late_pending"),
+            ({"hooks_defend_late_ready": "0"}, False, "waiting"),
+        ]
+        for changes, target, expected in cases:
+            with self.subTest(expected=expected, target=target):
+                result = self.observer_shell({**defaults, **changes}, target=target)
+                self.assertEqual(result.stdout.strip(), expected)
+
+    def test_status_exposes_late_metrics_for_a_preexisting_target(self):
+        values = {"hooks_defend": "Y", "hooks_defend_preexisting": "1",
+                  "hooks_defend_late_ready": "1", "hooks_defend_late_disabled": "3",
+                  "hooks_defend_late_error": "0", "hooks_defend_late_symbols": "8"}
+        result = self.observer_shell(values, command="observer_status_output")
+        self.assertIn("hooks_defend_state=late_requests_disabled", result.stdout)
+        self.assertIn("hooks_defend_late_disabled=3", result.stdout)
+        self.assertIn("hooks_defend_late_symbols=8", result.stdout)
+        self.assertIn("hooks_defend_late_candidates=unknown", result.stdout)
+
     def test_runtime_snapshot_keeps_evidence_after_live_log_overwrite(self):
         values = {"hooks_defend": "Y", "hooks_defend_seen": "0"}
         result = self.observer_shell(values, command='''

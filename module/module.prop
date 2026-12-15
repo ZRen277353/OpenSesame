@@ -1,6 +1,6 @@
 id=opensesame
 name=OpenSesame
-version=v0.4.1
-versionCode=10
+version=v0.5.0
+versionCode=11
 author=ZRen277353
-description=芝麻开门: vermagic / CRC 放行与 hooks_defend 探针提前监听, 多 GKI KMI 自动适配。功能默认全开, 开机自启默认关闭。hooks_defend 需要先于目标模块加载，支持时序诊断与状态快照。
+description=芝麻开门: vermagic / CRC 放行与 hooks_defend 前置及后置处理，多 GKI KMI 自动适配。功能默认全开，支持停用已注册的静态加载探针；实际效果需上机验证。

@@ -91,7 +91,7 @@ function featureLabels(data) {
 		labels.push("CRC");
 	}
 	if (data.active_hooks_defend === "1") {
-		labels.push("hooks_defend 监听");
+		labels.push("hooks_defend 处理");
 	}
 	return labels;
 }
@@ -137,12 +137,16 @@ function applyStatus(data) {
 		? data.hooks_defend_session_blocked : (data.hooks_defend_blocked || "0");
 	const missed = data.hooks_defend_missed || "0";
 	const hints = {
-		unloaded: "需要先于 hooks_defend 加载",
-		disabled: "监听已关闭；此前禁用的探针需重启恢复",
+		unloaded: "支持对已加载目标进行静态加载探针的后置处理",
+		disabled: "处理已关闭；后置停用项已尝试恢复，提前拦截项需重启恢复",
 		error: `监听安装失败，错误码 ${data.hooks_defend_error || "未知"}`,
 		unavailable: "观察探针未就绪，请检查日志",
-		waiting: "观察探针已就绪，目标当前未加载",
-		target_unobserved: "目标已加载，本次监听未覆盖其初始化；请提前加载 OpenSesame",
+		waiting: "处理已就绪，等待 hooks_defend 加载",
+		target_unobserved: "目标已加载，当前 ko 未覆盖初始化；请更新支持后置处理的 ko",
+		late_pending: "目标已加载，正在等待后置扫描结果",
+		late_no_matches: "后置扫描完成，未确认可停用的静态加载探针；请采集厂商 ko",
+		late_error: `后置处理失败，错误码 ${data.hooks_defend_late_error || "未知"}`,
+		late_requests_disabled: `已后置停用 ${data.hooks_defend_late_disabled || "0"} 个现有加载探针；请实测第三方 ko`,
 		incomplete: "目标初始化与监听安装发生竞态，覆盖不完整",
 		observed_no_requests: "已覆盖目标初始化，尚未处理探针注册；不能确认拦截已解除",
 		requests_disabled: `本轮已标记禁用 ${blocked} 个探针请求；请实测第三方 ko`,
@@ -153,6 +157,10 @@ function applyStatus(data) {
 		defendHint = state.loaded && data.active_hooks_defend === "1"
 			? "当前 ko 缺少时序状态，请更新独立加载的 ko"
 			: hints.unloaded;
+	}
+	if (data.hooks_defend_state === "late_requests_disabled" &&
+		data.hooks_defend_late_error && data.hooks_defend_late_error !== "0") {
+		defendHint += `；部分处理错误 ${data.hooks_defend_late_error}`;
 	}
 	if (data.running_version && data.running_version !== "unknown") {
 		defendHint += `；运行 ko v${data.running_version}`;

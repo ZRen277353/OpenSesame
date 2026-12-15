@@ -7,13 +7,16 @@
  *
  * The hooks_defend observer must be installed BEFORE that module starts
  * initialization. It marks its NEW kprobe/kretprobe requests disabled; it
- * never walks private probe lists or retains foreign probe/module pointers.
+ * copies address ranges. The post-load path uses pinned, static probe objects
+ * and the kernel disable/enable APIs; it never changes private probe lists.
  * See README.md for the supported mechanism and restoration limitations.
  */
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/atomic.h>
+#include <linux/err.h>
+#include <linux/jiffies.h>
 #include <linux/kprobes.h>
 #include <linux/kobject.h>
 #include <linux/ktime.h>
@@ -22,6 +25,7 @@
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
 #include <linux/ratelimit.h>
+#include <linux/sched.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/version.h>
@@ -68,6 +72,8 @@ static unsigned long opensesame_boot_ms(void)
 {
 	return (unsigned long)ktime_to_ms(ktime_get_boottime());
 }
+
+#include "hooks_defend_late.h"
 
 static int opensesame_defend_present(void)
 {
@@ -298,7 +304,7 @@ static int opensesame_defend_start(void)
 		READ_ONCE(opensesame_defend_watch_ms),
 		READ_ONCE(opensesame_defend_preexisting));
 	if (READ_ONCE(opensesame_defend_preexisting) == 1)
-		pr_warn("hooks_defend existed before observer setup; previous hooks are not changed\n");
+		pr_warn("hooks_defend existed before observer setup; early path did not cover existing registrations\n");
 	return 0;
 
 err_kprobe:
@@ -323,7 +329,7 @@ static void opensesame_defend_stop(void)
 	unregister_kprobe(&opensesame_defend_kp);
 	cancel_work_sync(&opensesame_defend_work);
 	opensesame_defend_clear_ranges();
-	pr_info("hooks_defend observer stopped; previously disabled probes stay disabled until owner reload/reboot\n");
+	pr_info("hooks_defend early observer stopped; early-marked requests require owner reload/reboot\n");
 }
 
 static int opensesame_defend_seen_get(char *buffer, const struct kernel_param *kp)
@@ -422,6 +428,23 @@ MODULE_PARM_DESC(hooks_defend_blocked, "Registration requests marked disabled, n
 module_param_cb(hooks_defend_missed, &opensesame_missed_ops, NULL, 0444);
 MODULE_PARM_DESC(hooks_defend_missed, "Missed observer callbacks; nonzero means coverage is incomplete");
 
+module_param_cb(hooks_defend_late_ready, &opensesame_read_bool_ops,
+	&opensesame_late_ready, 0444);
+module_param_cb(hooks_defend_late_error, &opensesame_read_int_ops,
+	&opensesame_late_error, 0444);
+module_param_cb(hooks_defend_late_disabled, &opensesame_read_ulong_ops,
+	&opensesame_late_disabled, 0444);
+module_param_cb(hooks_defend_late_candidates, &opensesame_read_ulong_ops,
+	&opensesame_late_candidates, 0444);
+module_param_cb(hooks_defend_late_symbols, &opensesame_read_ulong_ops,
+	&opensesame_late_symbols, 0444);
+module_param_cb(hooks_defend_late_targets, &opensesame_read_ulong_ops,
+	&opensesame_late_targets, 0444);
+module_param_cb(hooks_defend_late_scan_ms, &opensesame_read_ulong_ops,
+	&opensesame_late_scan_ms, 0444);
+module_param_cb(hooks_defend_late_restore_errors, &opensesame_read_ulong_ops,
+	&opensesame_late_restore_errors, 0444);
+
 static int opensesame_vermagic_ret_handler(struct kretprobe_instance *ri,
 					   struct pt_regs *regs)
 {
@@ -459,9 +482,16 @@ static int opensesame_apply_feature(bool *enabled, bool enable)
 	int ret;
 
 	if (enabled == &opensesame_hooks_defend_enabled) {
-		if (enable)
-			return opensesame_defend_start();
+		if (enable) {
+			int late_ret;
+
+			ret = opensesame_defend_start();
+			late_ret = opensesame_late_start();
+			/* Either path can work independently of the other. */
+			return ret && late_ret ? ret : 0;
+		}
 		opensesame_defend_stop();
+		opensesame_late_stop();
 		return 0;
 	}
 
@@ -523,7 +553,7 @@ MODULE_PARM_DESC(vermagic, "Bypass same_magic() vermagic checks (default: 1)");
 module_param_cb(crc, &opensesame_bool_ops, &opensesame_crc_enabled, 0644);
 MODULE_PARM_DESC(crc, "Bypass check_version() symbol CRC checks (default: 1)");
 module_param_cb(hooks_defend, &opensesame_bool_ops, &opensesame_hooks_defend_enabled, 0644);
-MODULE_PARM_DESC(hooks_defend, "Disable future hooks_defend probe registrations; load first (default: 1)");
+MODULE_PARM_DESC(hooks_defend, "Early registration guard and post-load static loader-probe disable (default: 1)");
 
 static int __init opensesame_init(void)
 {
@@ -572,15 +602,16 @@ static void __exit opensesame_exit(void)
 	mutex_lock(&opensesame_lock);
 	opensesame_initialized = false;
 	opensesame_defend_stop();
+	opensesame_late_stop();
 	opensesame_apply_feature(&opensesame_crc_enabled, false);
 	opensesame_apply_feature(&opensesame_vermagic_enabled, false);
 	mutex_unlock(&opensesame_lock);
-	pr_info("unloaded: vermagic/CRC restored; disabled foreign probes require owner reload/reboot\n");
+	pr_info("unloaded: vermagic/CRC restored; late restoration attempted; early-disabled requests require owner reload/reboot\n");
 }
 
 module_init(opensesame_init);
 module_exit(opensesame_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("ZRen277353");
-MODULE_VERSION("0.4.1");
-MODULE_DESCRIPTION("OpenSesame: vermagic, CRC and early hooks_defend probe controls");
+MODULE_VERSION("0.5.0");
+MODULE_DESCRIPTION("OpenSesame: vermagic, CRC and post-load hooks_defend probe controls");

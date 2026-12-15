@@ -1,8 +1,8 @@
 # OpenSesame
 
-> 芝麻开门 —— vermagic / CRC 放行与 hooks_defend 探针提前监听
+> 芝麻开门 —— vermagic / CRC 放行与 hooks_defend 前置及后置处理
 
-> 早期版本由 ZCode / GLM-5.3-Flash 协助开发；v0.4.x 由 Codex 协助更新。
+> 早期版本由 ZCode / GLM-5.3-Flash 协助开发；v0.4.x 起由 Codex 协助更新。
 > 设备端实测与验证由项目所有者完成。
 
 <div align="center">
@@ -17,15 +17,15 @@
 |---|---|---|
 | `vermagic` | 1 | 让 `same_magic()` 返回成功 |
 | `crc` | 1 | 让 `check_version()` 返回成功 |
-| `hooks_defend` | 1 | 提前监听并将属于 `hooks_defend` 的新 kprobe/kretprobe 注册请求标记为禁用 |
+| `hooks_defend` | 1 | 前置拦截新注册请求，并尝试后置停用已加载目标的静态模块加载探针 |
 
 直接 `insmod opensesame.ko` 时，省略的功能参数均按 1 处理；单项传 0 可关闭。
 WebUI 与加载脚本会显式传入三个开关，保留已保存的 0。`auto_start` 仍默认 0：
 安装模块包本身不会执行 insmod。
 
 - **独立开关**：参数、WebUI 和配置文件控制三个功能；某项初始化失败会记录错误并关闭该项，其他成功的功能继续工作；全部请求的功能均失败时加载报错。
-- **提前监听**：由 SukiSU Nova 单独提前加载 ko 后，等待 `hooks_defend` 初始化。只支持下文列出的 kprobe 注册机制，厂商模块尚未实机验证。
-- **恢复边界**：vermagic / CRC 可动态恢复；已标记禁用的厂商探针不会在关闭监听或卸载 OpenSesame 时自动恢复，重启恢复原启动流程。
+- **后置处理**：v0.5.0 起，即使厂商模块已经加载，也会识别其静态加载探针并请求内核停用；前置监听仍保留。实际厂商固件尚待上机验证。
+- **恢复边界**：vermagic / CRC 可动态恢复；后置处理会在关闭/卸载时尝试恢复本轮停用的探针，前置标记禁用的请求仍需重启恢复。
 - **多 KMI**：GitHub Actions 构建 android14-6.1 / android13-5.15 / android14-5.15 / android15-6.6，模块包按 `uname -r` 选择 ko。
 - **开机自启**：普通 `service.sh` 较晚运行且带原有熔断；SukiSU Nova 的独立提前加载不经过该脚本，也不受其熔断保护。
 
@@ -35,7 +35,7 @@ WebUI 与加载脚本会显式传入三个开关，保留已保存的 0。`auto_
 - [演进历程: 这个模块是怎么一步步做出来的](#演进历程-这个模块是怎么一步步做出来的)
 - [实战状态](#实战状态)
 - [支持范围与 KMI 自动适配](#支持范围与-kmi-自动适配)
-- [hooks_defend 提前加载](#hooks_defend-提前加载)
+- [hooks_defend 前置及后置处理](#hooks_defend-前置及后置处理)
 - [使用方法](#使用方法)
 - [免解锁 (漏洞 root) 设备适用性](#免解锁-漏洞-root-设备适用性)
 - [防 bootloop 设计](#防-bootloop-设计)
@@ -137,13 +137,13 @@ vermagic 与符号 CRC 放行都不会修复 ABI 或结构体布局不兼容。
 从 v0.4.0 起两项按需求默认开启；需要保留检查时显式传
 `vermagic=0` / `crc=0`。第三方 ko 仍可能因签名、LSM、缺少符号等其他原因被拒绝。
 
-## hooks_defend 提前加载
+## hooks_defend 前置及后置处理
 
 本功能是针对“厂商模块通过 kprobe / kretprobe 拦截模块加载”的实现，
 并未拿到当前 OriginOS 固件中的 `hooks_defend.ko`，因此不能保证适用于每个系统版本。
-如果厂商使用 ftrace、inline hook、LSM、独立签名校验，或已经完成注册，此功能不会补处理。
+如果厂商使用 ftrace、inline hook、LSM 或独立校验代码，不在此探针处理范围内。后置处理覆盖已注册的静态探针，动态分配对象和后续显式重新启用需要另外验证。
 
-实现顺序：
+前置路径保持原有顺序：
 
 1. OpenSesame 注册模块通知和 `register_kprobe` / `register_kretprobe` 的入口观察探针。
 2. 收到名称严格等于 `hooks_defend` 的 COMING 通知后，复制该模块的代码和数据地址范围。
@@ -154,6 +154,22 @@ vermagic 与符号 CRC 放行都不会修复 ABI 或结构体布局不兼容。
 4. 回调只改待注册探针标志和计数，日志异步输出。不会遍历私有探针链表、调用
    `kallsyms_lookup_name` 或修改 PC。LIVE 时移除 init 地址范围，GOING 时清空所有范围。
 5. 关闭监听时先阻止新处理，再注销通知和观察探针，最后同步取消日志工作。
+
+v0.5.0 的后置路径独立执行：
+
+1. 在工作队列中查找名称严格为 `hooks_defend` 的 LIVE 模块，先取得模块 kobject 引用，再取得模块引用，避免扫描过程中卸载。
+2. 读取它永久保留的 `core_kallsyms`，仅检查有边界的静态对象符号。候选对象和回调必须归属该模块，探针地址必须匹配已解析的模块加载路径入口。
+3. 通过内核 `disable_kprobe()` 处理候选；该 API 在内核探针锁内验证注册对象身份。只有返回成功且禁用标志实际置位，才记录为本次停用对象。不会直接修改私有探针链表或覆写函数机器码。
+4. 最多保留 64 个由本轮从启用变为禁用的静态探针指针，同时持有厂商模块引用。原本就禁用的对象不会在关闭时被启用。
+5. 关闭功能或卸载时取消工作，通过 `enable_kprobe()` 尝试恢复记录的对象，再释放模块引用。恢复失败单独计数。
+
+后置处理不依赖用户空间 kallsyms 地址是否被隐藏。它依赖可解析的 `kallsyms_lookup_name`、`disable_kprobe` / `enable_kprobe` 和厂商静态对象符号；
+这些 API 未必是 GKI 导出，代码通过临时禁用探针取得运行时查找入口，不向模块增加未保证导出的符号依赖。
+只扫描永久模块内存，不追踪堆分配探针或内核私有注册链表。一次扫描完成后不会持续轮询已找到目标，也不自动压制后续 `enable_kprobe()`。
+厂商暂时未出现或仍在初始化时，会继续等待；因此无需通过加载顺序来满足后置路径。
+
+只读参数中的 `late_disabled > 0` 表示本轮确认停用过现有加载探针，仍需实际加载第三方 ko 验证结果。
+`late_ready=1, late_disabled=0` 表示扫描完成但未确认可处理对象，不应显示为已解除检测。
 
 注册语义参考 [Linux v6.1 kernel/kprobes.c](https://github.com/torvalds/linux/blob/v6.1/kernel/kprobes.c)
 和 [Kprobes 文档](https://docs.kernel.org/trace/kprobes.html)。6.1 使用
@@ -169,7 +185,7 @@ sh /data/adb/modules/opensesame/control.sh prepare
 
 命令按设备 KMI 选择 ko，并用设备 vendor 模块的 vermagic 原位适配，**不执行 insmod**。
 它会输出准备好的 ko 绝对路径。将该文件复制到你在 SukiSU Nova 中配置的独立提前加载位置，
-保证 OpenSesame 初始化完成后才开始初始化 `hooks_defend`。
+若使用前置路径，仍应保证 OpenSesame 初始化完成后才开始初始化 `hooks_defend`；后置路径允许较晚加载。
 不要把通用 CI ko 未经适配就当成适配设备的文件；匹配 vermagic 也不保证其他 ABI 条件满足。
 
 加载参数示例：
@@ -177,7 +193,7 @@ sh /data/adb/modules/opensesame/control.sh prepare
 ```sh
 # 省略参数：请求开启三项功能
 insmod /path/to/opensesame.ko
-# 仅请求 hooks_defend 提前监听
+# 仅请求 hooks_defend 前置及后置处理
 insmod /path/to/opensesame.ko vermagic=0 crc=0 hooks_defend=1
 # 三项均关闭，加载为空载模块
 insmod /path/to/opensesame.ko vermagic=0 crc=0 hooks_defend=0
@@ -197,6 +213,12 @@ insmod /path/to/opensesame.ko vermagic=0 crc=0 hooks_defend=0
 | `hooks_defend_error` | 最近一次监听安装的错误码；成功为 0 |
 | `hooks_defend_watch_ms` / `hooks_defend_coming_ms` / `hooks_defend_live_ms` / `hooks_defend_going_ms` | 本轮相关事件的开机毫秒时间；尚未记录为 0 |
 | `hooks_defend_session_blocked` | 本轮监听中标记禁用的请求数；累计总数仍由 blocked 给出 |
+| `hooks_defend_late_ready` | 后置静态对象扫描是否完成 |
+| `hooks_defend_late_error` | 后置安装或扫描错误码；成功为 0 |
+| `hooks_defend_late_disabled` | 本轮确认停用并持有引用的现有加载探针数；关闭后清零 |
+| `hooks_defend_late_candidates` / `hooks_defend_late_symbols` / `hooks_defend_late_targets` | 候选探针、被扫描静态对象、可解析加载入口数 |
+| `hooks_defend_late_scan_ms` | 本轮扫描完成的开机毫秒时间 |
+| `hooks_defend_late_restore_errors` | 恢复本轮后置改动时的失败次数 |
 
 ```sh
 grep -H . /sys/module/opensesame/parameters/hooks_defend*
@@ -205,7 +227,7 @@ dmesg | grep -E 'opensesame|hooks_defend'
 
 `seen=1, blocked=0` 不能说明检测已关闭；可能用了其他机制、请求已经禁用，或注册早于观察。
 从 v0.4.1 起，启动监听时用模块 kset 的引用计数接口检查目标是否已经存在，仅记录存在性；
-不会据此访问或补改已安装的厂商探针。存在性检查不是对其他模块加载的原子快照。
+该前置存在性检查不是对其他模块加载的原子快照。v0.5.0 的后置工作另外取得模块引用，识别并处理已注册的静态加载探针。
 `covered=1` 仅表示 COMING 到达时两个观察探针已准备好，仍需结合 missed、raced 和实际加载结果判断。
 
 WebUI 和 `control.sh status` 会区分等待目标、目标已加载但未覆盖初始化、安装失败、
@@ -215,9 +237,8 @@ WebUI 和 `control.sh status` 会区分等待目标、目标已加载但未覆�
 服务在发现 ko 已由外部加载器装入后也会保存 `runtime-state.txt` 和相关 `runtime-kernel.log`，
 不依赖管理模块的自动加载开关。也可手动执行 `control.sh snapshot` 保存当前状态。
 这不改变 SukiSU 的加载阶段，也不能把一个较晚的加载动作变成早期加载。
-`hooks_defend=0` 只停止后续拦截，不会恢复已经禁用的厂商探针。
-不保存外部探针指针，因而不会自动调用 enable_kprobe 恢复；建议重启恢复。
-若厂商后续主动调用 enable_kprobe 重新启用，也不在此注册拦截机制的覆盖范围内。
+`hooks_defend=0` 停止两条路径，尝试恢复本轮后置停用的对象并释放模块引用；前置标记禁用的请求仍建议重启恢复。
+持有后置对象期间，厂商模块的正常卸载会因引用而被阻止。若厂商之后主动重新启用探针，不在本次单轮扫描的覆盖范围内。
 
 如果启动日志显示厂商从第一阶段 ramdisk 的 `/lib/modules/hooks_defend.ko` 加载，
 而常规采集包没有包含它，可以运行独立的厂商代码采集脚本：
@@ -387,8 +408,8 @@ ddk 构建的 this_module 重定位 (init@0x170, exit@0x3d8) 与 vivo 内核
 
 前提: 内核启用 CONFIG_KPROBES, 且 kallsyms 保留对应目标符号。
 `vermagic` 需要 `same_magic`，`crc` 需要 `check_version`，`hooks_defend`
-需要模块通知以及可探测的 `register_kprobe` / `register_kretprobe`。若符号被内联
-或禁止探测，对应功能会记录失败并关闭；其他成功的功能仍可使用。不确定请跑探测脚本:
+前置路径需要模块通知以及可探测的 `register_kprobe` / `register_kretprobe`，后置路径需要上述运行时查找与静态对象符号。两条路径可独立降级；均不可用才关闭该功能。若符号被内联
+或禁止探测，对应路径记录失败；其他成功的功能仍可使用。不确定请跑探测脚本:
 
 ```bash
 adb push scripts/probe.sh /data/local/tmp/
@@ -403,7 +424,7 @@ adb shell "su -c 'sh /data/local/tmp/probe.sh'"
 3. WebUI 可设置 vermagic、CRC 和 hooks_defend，再点「加载模块」应用。
    脚本对三个开关都传入明确的 0/1；配置文件已有的 0 会保留。
 4. `hooks_defend` 需要提前加载时，按上节使用 `control.sh prepare` 准备 ko，
-   由 SukiSU Nova 单独管理加载时机。普通 WebUI 加载不会追溯处理已存在的探针。
+   由 SukiSU Nova 单独管理加载时机。v0.5.0 的普通 WebUI 加载也会尝试后置处理。
 5. 在 WebUI 查看活动参数、目标模块观察状态、注册处理计数和内核日志。
 
 ## 免解锁 (漏洞 root) 设备适用性
@@ -457,7 +478,9 @@ su -c 'cat /sys/fs/pstore/console-ramoops-0 | tail -c 6000'   # 上次崩溃现�
 
 - `vermagic unavailable` = 检查 same_magic 是否存在、是否被内联或禁止探测;
 - `CRC unavailable` = 检查 check_version 符号与 kretprobe 支持;
-- `hooks_defend disabled after initialization error` = 观察探针或模块通知注册失败，查看 errno;
+- `hooks_defend disabled after initialization error` = 前置与后置路径均无法安装，查看两个 error 参数;
+- `hooks_defend: late setup unavailable` = 后置入口无法解析或被禁止探测；查看 late_error;
+- `late scan ready` 且 `disabled=0` = 未确认可处理静态加载探针，需要厂商 ko 定位实际机制;
 - `disagrees about version of symbol` = CRC 开关未打开, 驱动 ABI 与内核
   不兼容, 被内核正确拦截;
 - `模块目录里找不到 ko 文件` = 装了 v0.2.0 及更早的**单 KMI 包**
@@ -470,10 +493,10 @@ su -c 'cat /sys/fs/pstore/console-ramoops-0 | tail -c 6000'   # 上次崩溃现�
 
 vermagic / CRC 的 kretprobe 返回处理函数只改返回寄存器。
 hooks_defend 观察探针只修改归属已匹配厂商模块的待注册探针 flags。
-模块通知复制地址范围，异步工作输出日志；不会扫描或修改用户进程内存。
+模块通知复制地址范围，异步工作输出日志；后置工作检查有模块引用保护的静态对象，调用内核停用 API。不会扫描或修改用户进程内存。
 
 卸载会移除 OpenSesame 自己的探针并恢复 vermagic / CRC 的原始检查，
-但不自动恢复已经禁用的厂商探针，也不会卸载其他已加载的驱动。
+并尝试恢复本轮后置停用的对象；前置标记禁用的请求仍需重启恢复，也不会卸载其他已加载的驱动。
 重启会重新执行系统原始加载流程。模块不会隐藏自身，不能保证任何第三方软件的检测结果。
 
 ## 已知限制
@@ -491,7 +514,8 @@ hooks_defend 观察探针只修改归属已匹配厂商模块的待注册探针 
 ```
 open-sesame/
 ├── kernel/                    # 内核补丁模块源码 (ddk 云端矩阵构建)
-│   ├── opensesame.c           # 校验返回控制 / hooks_defend 提前观察 / 状态参数
+│   ├── opensesame.c           # 校验返回控制 / 前置观察 / 状态参数
+│   ├── hooks_defend_late.h    # 后置静态加载探针识别 / 停用 / 恢复
 │   └── Makefile
 ├── module/                    # SakiSU/KernelSU 模块
 │   ├── module.prop

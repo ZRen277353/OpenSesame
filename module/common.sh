@@ -118,21 +118,45 @@ target_loaded() {
 }
 
 defend_state() {
-	local error watching covered raced seen session
+	local error watching covered raced seen session late_error late_ready late_targets
 	loaded || { echo unloaded; return; }
 	error=$(module_value parameters/hooks_defend_error)
+	if [ "$(active_feature hooks_defend)" != 1 ]; then
+		case "$error" in ''|0) echo disabled ;; *) echo error ;; esac
+		return
+	fi
+	# A late result can be useful even if early observer setup failed.
+	if [ "$(module_counter hooks_defend_late_disabled)" -gt 0 ]; then
+		echo late_requests_disabled; return
+	fi
+	covered=$(module_value parameters/hooks_defend_covered)
+	session=$(module_counter hooks_defend_session_blocked)
+	if [ "$covered" = 1 ] && [ "$session" -gt 0 ]; then
+		echo requests_disabled; return
+	fi
+	late_error=$(module_value parameters/hooks_defend_late_error)
+	late_ready=$(module_value parameters/hooks_defend_late_ready)
+	if [ "$late_ready" = 1 ]; then
+		case "$late_error" in ''|0) echo late_no_matches ;; *) echo late_error ;; esac
+		return
+	fi
+	late_targets=$(module_counter hooks_defend_late_targets)
+	if [ "$late_targets" -gt 0 ] && [ "$late_error" = 0 ]; then
+		if target_loaded; then echo late_pending; else echo waiting; fi
+		return
+	fi
+	if target_loaded; then
+		case "$late_error" in ''|0) ;; *) echo late_error; return ;; esac
+	fi
 	case "$error" in ''|0) ;; *) echo error; return ;; esac
-	[ "$(active_feature hooks_defend)" = 1 ] || { echo disabled; return; }
 	watching=$(module_value parameters/hooks_defend_watching)
 	[ "$watching" != 0 ] || { echo unavailable; return; }
 	raced=$(module_value parameters/hooks_defend_raced)
 	[ "$raced" != 1 ] || { echo incomplete; return; }
 	target_loaded || { echo waiting; return; }
-	covered=$(module_value parameters/hooks_defend_covered)
 	seen=$(module_value parameters/hooks_defend_seen)
 	if [ "$covered" = 1 ]; then
-		session=$(module_counter hooks_defend_session_blocked)
-		if [ "$session" -gt 0 ]; then echo requests_disabled; else echo observed_no_requests; fi
+		echo observed_no_requests
 	elif [ "$covered" = 0 ] || [ "$seen" = 0 ]; then
 		echo target_unobserved
 	else
@@ -146,7 +170,7 @@ observer_status_output() {
 	echo "hooks_defend_state=$(defend_state)"
 	value=$(module_value version)
 	echo "running_version=${value:-unknown}"
-	for name in hooks_defend_watching hooks_defend_preexisting hooks_defend_covered hooks_defend_raced hooks_defend_error hooks_defend_watch_ms hooks_defend_coming_ms hooks_defend_live_ms hooks_defend_going_ms hooks_defend_session_blocked; do
+	for name in hooks_defend_watching hooks_defend_preexisting hooks_defend_covered hooks_defend_raced hooks_defend_error hooks_defend_watch_ms hooks_defend_coming_ms hooks_defend_live_ms hooks_defend_going_ms hooks_defend_session_blocked hooks_defend_late_ready hooks_defend_late_error hooks_defend_late_disabled hooks_defend_late_candidates hooks_defend_late_symbols hooks_defend_late_targets hooks_defend_late_scan_ms hooks_defend_late_restore_errors; do
 		value=$(module_value "parameters/$name")
 		echo "$name=${value:-unknown}"
 	done
@@ -183,7 +207,9 @@ record_runtime_status() {
 		rm -f "$kernel_tmp"
 	)
 	case "$(defend_state)" in
-		target_unobserved) log "hooks_defend 已加载，但本次监听未覆盖其初始化；需要将 OpenSesame 的加载位置提前" ;;
+		target_unobserved) log "hooks_defend 已加载，当前 ko 未覆盖其初始化；更新支持后置处理的 ko 并查看 late 状态" ;;
+		late_no_matches) log "hooks_defend 后置扫描完成，未确认可停用的静态加载探针；请采集厂商 ko" ;;
+		late_error) log "hooks_defend 后置处理失败，请查看 late_error 和内核日志" ;;
 		incomplete) log "hooks_defend 初始化与监听安装发生竞态，本次覆盖不完整" ;;
 		error|unavailable) log "hooks_defend 监听不可用，请查看运行状态快照" ;;
 	esac

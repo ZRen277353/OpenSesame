@@ -36,7 +36,7 @@ const active = { loaded: "1", active_hooks_defend: "1", hooks_defend: "1" };
 
 test("device report never presents an already loaded target as waiting", () => {
     const els = renderStatus({ ...active, hooks_defend_state: "target_unobserved" });
-    assert.match(els.get("hooksDefendHint").textContent, /已加载.*未覆盖.*提前加载/);
+    assert.match(els.get("hooksDefendHint").textContent, /已加载.*未覆盖.*更新/);
     assert.doesNotMatch(els.get("hooksDefendHint").textContent, /等待/);
     assert.match(els.get("masterHint").textContent, /已启用/);
 });
@@ -62,4 +62,24 @@ test("setup failure and initialization race remain visible", () => {
 test("missing new diagnostics prompts replacement of the independently loaded ko", () => {
     const els = renderStatus(active);
     assert.match(els.get("hooksDefendHint").textContent, /缺少时序状态.*更新/);
+});
+
+
+test("post-load handling is shown without claiming a verified bypass", () => {
+    const els = renderStatus({ ...active, hooks_defend_state: "late_requests_disabled",
+        hooks_defend_preexisting: "1", hooks_defend_late_disabled: "4",
+        hooks_defend_late_error: "0", running_version: "0.5.0" });
+    const hint = els.get("hooksDefendHint").textContent;
+    assert.match(hint, /后置停用 4 个现有加载探针.*请实测/);
+    assert.match(hint, /v0\.5\.0/);
+    assert.doesNotMatch(hint, /请提前|已解除|已成功/);
+});
+
+test("late failures and partial results remain explicit", () => {
+    const failure = renderStatus({ ...active, hooks_defend_state: "late_error",
+        hooks_defend_late_error: "-95" });
+    assert.match(failure.get("hooksDefendHint").textContent, /后置处理失败.*-95/);
+    const partial = renderStatus({ ...active, hooks_defend_state: "late_requests_disabled",
+        hooks_defend_late_disabled: "2", hooks_defend_late_error: "-28" });
+    assert.match(partial.get("hooksDefendHint").textContent, /后置停用 2.*部分处理错误 -28/);
 });
