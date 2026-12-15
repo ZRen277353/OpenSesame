@@ -108,10 +108,92 @@ feature_summary() {
 	printf '%s' "$summary"
 }
 
+module_value() {
+	# Preserve unavailable values: missing diagnostics must not become a false zero.
+	cat "/sys/module/$MODNAME/$1" 2>/dev/null | tr -d '\r\n'
+}
+
+target_loaded() {
+	[ -d /sys/module/hooks_defend ]
+}
+
+defend_state() {
+	local error watching covered raced seen session
+	loaded || { echo unloaded; return; }
+	error=$(module_value parameters/hooks_defend_error)
+	case "$error" in ''|0) ;; *) echo error; return ;; esac
+	[ "$(active_feature hooks_defend)" = 1 ] || { echo disabled; return; }
+	watching=$(module_value parameters/hooks_defend_watching)
+	[ "$watching" != 0 ] || { echo unavailable; return; }
+	raced=$(module_value parameters/hooks_defend_raced)
+	[ "$raced" != 1 ] || { echo incomplete; return; }
+	target_loaded || { echo waiting; return; }
+	covered=$(module_value parameters/hooks_defend_covered)
+	seen=$(module_value parameters/hooks_defend_seen)
+	if [ "$covered" = 1 ]; then
+		session=$(module_counter hooks_defend_session_blocked)
+		if [ "$session" -gt 0 ]; then echo requests_disabled; else echo observed_no_requests; fi
+	elif [ "$covered" = 0 ] || [ "$seen" = 0 ]; then
+		echo target_unobserved
+	else
+		echo legacy_unknown
+	fi
+}
+
+observer_status_output() {
+	local name value
+	if target_loaded; then echo hooks_defend_target_loaded=1; else echo hooks_defend_target_loaded=0; fi
+	echo "hooks_defend_state=$(defend_state)"
+	value=$(module_value version)
+	echo "running_version=${value:-unknown}"
+	for name in hooks_defend_watching hooks_defend_preexisting hooks_defend_covered hooks_defend_raced hooks_defend_error hooks_defend_watch_ms hooks_defend_coming_ms hooks_defend_live_ms hooks_defend_going_ms hooks_defend_session_blocked; do
+		value=$(module_value "parameters/$name")
+		echo "$name=${value:-unknown}"
+	done
+}
+
+record_runtime_status() {
+	local tmp="$MODDIR/runtime-state.txt.tmp.$$"
+	local kernel_tmp="$MODDIR/runtime-kernel.log.tmp.$$"
+	(
+		umask 077
+		{
+			printf 'captured_at=%s\n' "$(date '+%Y-%m-%d %H:%M:%S %z')"
+			printf 'boot_id=%s\n' "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+			printf 'uptime=%s\n' "$(cat /proc/uptime 2>/dev/null)"
+			if loaded; then echo loaded=1; else echo loaded=0; fi
+			for name in vermagic crc hooks_defend hooks_defend_seen hooks_defend_blocked hooks_defend_missed; do
+				printf '%s=%s\n' "$name" "$(module_value "parameters/$name")"
+			done
+			observer_status_output
+		} > "$tmp" && mv "$tmp" "$MODDIR/runtime-state.txt"
+	) || { log "无法保存运行状态快照"; return 1; }
+	# Capture relevant boot messages before a noisy vendor log overwrites them.
+	(
+		umask 077
+		dmesg 2>/dev/null | grep -iE 'opensesame|hooks.?defend|module verification|version magic|unknown symbol|disagrees about version' |
+			tail -c 65536 > "$kernel_tmp"
+		if [ -s "$kernel_tmp" ]; then
+			{
+				printf '# captured_at=%s\n' "$(date '+%Y-%m-%d %H:%M:%S %z')"
+				printf '# boot_id=%s\n' "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+				cat "$kernel_tmp"
+			} > "$kernel_tmp.header" && mv "$kernel_tmp.header" "$MODDIR/runtime-kernel.log"
+		fi
+		rm -f "$kernel_tmp"
+	)
+	case "$(defend_state)" in
+		target_unobserved) log "hooks_defend 已加载，但本次监听未覆盖其初始化；需要将 OpenSesame 的加载位置提前" ;;
+		incomplete) log "hooks_defend 初始化与监听安装发生竞态，本次覆盖不完整" ;;
+		error|unavailable) log "hooks_defend 监听不可用，请查看运行状态快照" ;;
+	esac
+	return 0
+}
+
 module_counter() {
 	name="$1"
 	loaded || { echo 0; return 0; }
-	value=$(cat "/sys/module/$MODNAME/parameters/$name" 2>/dev/null | tr -d '\r\n')
+	value=$(module_value "parameters/$name")
 	case "$value" in
 		''|*[!0-9]*) echo 0 ;;
 		*) echo "$value" ;;
@@ -121,7 +203,7 @@ module_counter() {
 active_feature() {
 	name="$1"
 	loaded || { echo 0; return 0; }
-	v=$(cat "/sys/module/$MODNAME/parameters/$name" 2>/dev/null | tr -d '\r\n')
+	v=$(module_value "parameters/$name")
 	case "$v" in
 		y|Y|1) echo 1 ;;
 		*) echo 0 ;;
@@ -269,5 +351,5 @@ load_ko() {
 }
 
 loaded() {
-	grep -q "$MODNAME" /proc/modules 2>/dev/null
+	grep -q "^$MODNAME[[:space:]]" /proc/modules 2>/dev/null
 }

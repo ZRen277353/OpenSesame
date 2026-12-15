@@ -122,7 +122,7 @@ function applyStatus(data) {
 
 	if (state.loaded) {
 		els.masterHint.textContent = active.length
-			? `当前生效: ${active.join(" + ")}`
+			? `已启用: ${active.join(" + ")}`
 			: "模块已加载，当前没有校验放行生效";
 	} else if (configured.length) {
 		els.masterHint.textContent = `已选择: ${configured.join(" + ")}`;
@@ -133,15 +133,29 @@ function applyStatus(data) {
 	els.vermagicSwitch.checked = data.vermagic === "1";
 	els.crcSwitch.checked = data.crc === "1";
 	els.hooksDefendSwitch.checked = data.hooks_defend === "1";
-	const blocked = data.hooks_defend_blocked || "0";
+	const blocked = data.hooks_defend_session_blocked && data.hooks_defend_session_blocked !== "unknown"
+		? data.hooks_defend_session_blocked : (data.hooks_defend_blocked || "0");
 	const missed = data.hooks_defend_missed || "0";
-	let defendHint = "需要先于 hooks_defend 加载";
-	if (state.loaded && data.active_hooks_defend === "1") {
-		defendHint = data.hooks_defend_seen === "1"
-			? `已见目标，已标记禁用 ${blocked} 个探针注册请求`
-			: "等待 hooks_defend 初始化；已加载的目标不会补处理";
-	} else if (blocked !== "0") {
-		defendHint = `监听已关闭；已禁用 ${blocked} 个注册请求，重启可恢复`;
+	const hints = {
+		unloaded: "需要先于 hooks_defend 加载",
+		disabled: "监听已关闭；此前禁用的探针需重启恢复",
+		error: `监听安装失败，错误码 ${data.hooks_defend_error || "未知"}`,
+		unavailable: "观察探针未就绪，请检查日志",
+		waiting: "观察探针已就绪，目标当前未加载",
+		target_unobserved: "目标已加载，本次监听未覆盖其初始化；请提前加载 OpenSesame",
+		incomplete: "目标初始化与监听安装发生竞态，覆盖不完整",
+		observed_no_requests: "已覆盖目标初始化，尚未处理探针注册；不能确认拦截已解除",
+		requests_disabled: `本轮已标记禁用 ${blocked} 个探针请求；请实测第三方 ko`,
+		legacy_unknown: "运行中的旧版 ko 缺少时序状态，请更新独立加载的 ko",
+	};
+	let defendHint = hints[data.hooks_defend_state];
+	if (!defendHint) {
+		defendHint = state.loaded && data.active_hooks_defend === "1"
+			? "当前 ko 缺少时序状态，请更新独立加载的 ko"
+			: hints.unloaded;
+	}
+	if (data.running_version && data.running_version !== "unknown") {
+		defendHint += `；运行 ko v${data.running_version}`;
 	}
 	if (missed !== "0") {
 		defendHint += `；漏过 ${missed} 次回调，覆盖不完整`;

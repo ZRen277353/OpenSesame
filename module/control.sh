@@ -6,7 +6,7 @@ MODDIR="${0%/*}"
 . "$MODDIR/common.sh"
 
 usage() {
-	echo "usage: control.sh {status|prepare|start|stop|toggle|set <key> <0|1>|logs|clearlog}"
+	echo "usage: control.sh {status|snapshot|prepare|start|stop|toggle|set <key> <0|1>|logs|clearlog}"
 }
 
 status_output() {
@@ -24,6 +24,7 @@ status_output() {
 	echo "hooks_defend_seen=$(active_feature hooks_defend_seen)"
 	echo "hooks_defend_blocked=$(module_counter hooks_defend_blocked)"
 	echo "hooks_defend_missed=$(module_counter hooks_defend_missed)"
+	observer_status_output
 	echo "any_feature=$any_feature"
 	echo "kernel=$(uname -r)"
 	echo "module_dir=$MODDIR"
@@ -31,6 +32,7 @@ status_output() {
 
 start_module() {
 	if loaded; then
+		record_runtime_status
 		log "模块已经加载"
 		return 0
 	fi
@@ -46,6 +48,7 @@ start_module() {
 		echo 0 > "$MODDIR/failcount"
 		rm -f "$MODDIR/attempt" "$MODDIR/stable" "$MODDIR/verified"
 		log "加载成功: $(feature_summary)"
+		record_runtime_status
 		dmesg 2>/dev/null | tail -n 5
 		return 0
 	fi
@@ -77,6 +80,12 @@ logs_output() {
 	else
 		echo "(暂无脚本日志)"
 	fi
+	echo
+	echo "== 已保存的运行状态 =="
+	cat "$MODDIR/runtime-state.txt" 2>/dev/null || echo "(暂无快照)"
+	echo
+	echo "== 已保存的相关内核日志 =="
+	cat "$MODDIR/runtime-kernel.log" 2>/dev/null || echo "(暂无快照)"
 	echo
 	echo "== 内核日志 (opensesame) =="
 	dmesg 2>/dev/null | grep -i "$MODNAME" | tail -n 80 || echo "(暂无内核日志)"
@@ -114,6 +123,9 @@ set_flag() {
 }
 
 case "$1" in
+	snapshot)
+		record_runtime_status
+		;;
 	status)
 		status_output
 		;;

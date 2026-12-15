@@ -15,6 +15,8 @@
 
 #include <linux/atomic.h>
 #include <linux/kprobes.h>
+#include <linux/kobject.h>
+#include <linux/ktime.h>
 #include <linux/kstrtox.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
@@ -50,13 +52,45 @@ static struct opensesame_module_range
 static DEFINE_SPINLOCK(opensesame_defend_lock);
 static bool opensesame_defend_watching;
 static bool opensesame_defend_seen;
+static bool opensesame_defend_covered;
+static bool opensesame_defend_raced;
+/* -1 means the module kset was unavailable, not that the target was absent. */
+static int opensesame_defend_preexisting = -1;
+static int opensesame_defend_error;
+static unsigned long opensesame_defend_watch_ms;
+static unsigned long opensesame_defend_coming_ms;
+static unsigned long opensesame_defend_live_ms;
+static unsigned long opensesame_defend_going_ms;
 static atomic_long_t opensesame_defend_blocked = ATOMIC_LONG_INIT(0);
+static atomic_long_t opensesame_defend_session_blocked = ATOMIC_LONG_INIT(0);
+
+static unsigned long opensesame_boot_ms(void)
+{
+	return (unsigned long)ktime_to_ms(ktime_get_boottime());
+}
+
+static int opensesame_defend_present(void)
+{
+	struct kset *set = THIS_MODULE->mkobj.kobj.kset;
+	struct kobject *target;
+
+	if (!IS_ENABLED(CONFIG_SYSFS) || !set)
+		return -1;
+	/* Only check existence through the refcounted public kobject API. */
+	target = kset_find_obj(set, "hooks_defend");
+	if (!target)
+		return 0;
+	kobject_put(target);
+	return 1;
+}
 
 static void opensesame_defend_report(struct work_struct *work)
 {
-	pr_info_ratelimited("hooks_defend: seen=%u, disabled registration requests=%ld\n",
+	pr_info_ratelimited("hooks_defend: seen=%u covered=%u raced=%u, session disabled requests=%ld\n",
 		READ_ONCE(opensesame_defend_seen),
-		atomic_long_read(&opensesame_defend_blocked));
+		READ_ONCE(opensesame_defend_covered),
+		READ_ONCE(opensesame_defend_raced),
+		atomic_long_read(&opensesame_defend_session_blocked));
 }
 static DECLARE_WORK(opensesame_defend_work, opensesame_defend_report);
 
@@ -77,8 +111,21 @@ static int opensesame_defend_module_notify(struct notifier_block *nb,
 
 	spin_lock_irqsave(&opensesame_defend_lock, flags);
 	memset(opensesame_defend_ranges, 0, sizeof(opensesame_defend_ranges));
+	WRITE_ONCE(opensesame_defend_seen, true);
+	if (action == MODULE_STATE_COMING) {
+		WRITE_ONCE(opensesame_defend_coming_ms, opensesame_boot_ms());
+		WRITE_ONCE(opensesame_defend_covered,
+			  READ_ONCE(opensesame_defend_watching));
+		if (!READ_ONCE(opensesame_defend_watching))
+			WRITE_ONCE(opensesame_defend_raced, true);
+	} else if (action == MODULE_STATE_LIVE) {
+		WRITE_ONCE(opensesame_defend_live_ms, opensesame_boot_ms());
+		if (!READ_ONCE(opensesame_defend_covered))
+			WRITE_ONCE(opensesame_defend_raced, true);
+	} else {
+		WRITE_ONCE(opensesame_defend_going_ms, opensesame_boot_ms());
+	}
 	if (action != MODULE_STATE_GOING) {
-		WRITE_ONCE(opensesame_defend_seen, true);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
 		for (i = 0; i < MOD_MEM_NUM_TYPES; i++) {
 			if (action == MODULE_STATE_LIVE && mod_mem_type_is_init(i))
@@ -154,6 +201,7 @@ static void opensesame_defend_disable_request(struct kprobe *kp)
 	 */
 	WRITE_ONCE(kp->flags, flags | KPROBE_FLAG_DISABLED);
 	atomic_long_inc(&opensesame_defend_blocked);
+	atomic_long_inc(&opensesame_defend_session_blocked);
 	schedule_work(&opensesame_defend_work);
 }
 NOKPROBE_SYMBOL(opensesame_defend_disable_request);
@@ -205,11 +253,26 @@ static void opensesame_defend_clear_ranges(void)
 
 static int opensesame_defend_start(void)
 {
+	unsigned long flags;
 	int ret;
+
+	spin_lock_irqsave(&opensesame_defend_lock, flags);
+	WRITE_ONCE(opensesame_defend_seen, false);
+	WRITE_ONCE(opensesame_defend_covered, false);
+	WRITE_ONCE(opensesame_defend_raced, false);
+	WRITE_ONCE(opensesame_defend_watch_ms, 0);
+	WRITE_ONCE(opensesame_defend_coming_ms, 0);
+	WRITE_ONCE(opensesame_defend_live_ms, 0);
+	WRITE_ONCE(opensesame_defend_going_ms, 0);
+	memset(opensesame_defend_ranges, 0, sizeof(opensesame_defend_ranges));
+	spin_unlock_irqrestore(&opensesame_defend_lock, flags);
+	atomic_long_set(&opensesame_defend_session_blocked, 0);
+	WRITE_ONCE(opensesame_defend_error, 0);
+	WRITE_ONCE(opensesame_defend_preexisting, opensesame_defend_present());
 
 	ret = register_module_notifier(&opensesame_defend_notifier);
 	if (ret)
-		return ret;
+		goto err_record;
 	opensesame_defend_kp.addr = NULL;
 	opensesame_defend_kp.flags = 0;
 	ret = register_kprobe(&opensesame_defend_kp);
@@ -221,8 +284,21 @@ static int opensesame_defend_start(void)
 	if (ret)
 		goto err_kprobe;
 
+	/* A target may appear before notifier registration, with no event received. */
+	if (READ_ONCE(opensesame_defend_preexisting) != 1 &&
+	    opensesame_defend_present() == 1 &&
+	    !READ_ONCE(opensesame_defend_coming_ms))
+		WRITE_ONCE(opensesame_defend_preexisting, 1);
+
+	spin_lock_irqsave(&opensesame_defend_lock, flags);
+	WRITE_ONCE(opensesame_defend_watch_ms, opensesame_boot_ms());
 	WRITE_ONCE(opensesame_defend_watching, true);
-	pr_info("hooks_defend observer ready; load OpenSesame before hooks_defend\n");
+	spin_unlock_irqrestore(&opensesame_defend_lock, flags);
+	pr_info("hooks_defend observer ready at %lu ms; target present at start=%d\n",
+		READ_ONCE(opensesame_defend_watch_ms),
+		READ_ONCE(opensesame_defend_preexisting));
+	if (READ_ONCE(opensesame_defend_preexisting) == 1)
+		pr_warn("hooks_defend existed before observer setup; previous hooks are not changed\n");
 	return 0;
 
 err_kprobe:
@@ -231,6 +307,8 @@ err_notifier:
 	unregister_module_notifier(&opensesame_defend_notifier);
 	cancel_work_sync(&opensesame_defend_work);
 	opensesame_defend_clear_ranges();
+err_record:
+	WRITE_ONCE(opensesame_defend_error, ret);
 	return ret;
 }
 
@@ -259,6 +337,28 @@ static int opensesame_defend_blocked_get(char *buffer, const struct kernel_param
 			 atomic_long_read(&opensesame_defend_blocked));
 }
 
+static int opensesame_defend_session_get(char *buffer, const struct kernel_param *kp)
+{
+	return scnprintf(buffer, PAGE_SIZE, "%ld",
+		atomic_long_read(&opensesame_defend_session_blocked));
+}
+
+static int opensesame_read_bool(char *buffer, const struct kernel_param *kp)
+{
+	return scnprintf(buffer, PAGE_SIZE, "%u", READ_ONCE(*(bool *)kp->arg));
+}
+
+static int opensesame_read_int(char *buffer, const struct kernel_param *kp)
+{
+	return scnprintf(buffer, PAGE_SIZE, "%d", READ_ONCE(*(int *)kp->arg));
+}
+
+static int opensesame_read_ulong(char *buffer, const struct kernel_param *kp)
+{
+	return scnprintf(buffer, PAGE_SIZE, "%lu",
+		READ_ONCE(*(unsigned long *)kp->arg));
+}
+
 static int opensesame_defend_missed_get(char *buffer, const struct kernel_param *kp)
 {
 	return scnprintf(buffer, PAGE_SIZE, "%lu",
@@ -276,8 +376,47 @@ static const struct kernel_param_ops opensesame_missed_ops = {
 	.get = opensesame_defend_missed_get,
 };
 
+static const struct kernel_param_ops opensesame_session_ops = {
+	.get = opensesame_defend_session_get,
+};
+static const struct kernel_param_ops opensesame_read_bool_ops = {
+	.get = opensesame_read_bool,
+};
+static const struct kernel_param_ops opensesame_read_int_ops = {
+	.get = opensesame_read_int,
+};
+static const struct kernel_param_ops opensesame_read_ulong_ops = {
+	.get = opensesame_read_ulong,
+};
+
+module_param_cb(hooks_defend_watching,
+	&opensesame_read_bool_ops, &opensesame_defend_watching, 0444);
+MODULE_PARM_DESC(hooks_defend_watching, "Both observer probes are installed");
+module_param_cb(hooks_defend_preexisting,
+	&opensesame_read_int_ops, &opensesame_defend_preexisting, 0444);
+MODULE_PARM_DESC(hooks_defend_preexisting, "Target existed at observer setup: 1 yes, 0 no, -1 unknown");
+module_param_cb(hooks_defend_covered, &opensesame_read_bool_ops, &opensesame_defend_covered, 0444);
+MODULE_PARM_DESC(hooks_defend_covered, "Observers were ready at the last target COMING event");
+module_param_cb(hooks_defend_raced, &opensesame_read_bool_ops, &opensesame_defend_raced, 0444);
+MODULE_PARM_DESC(hooks_defend_raced, "An incomplete target initialization window was observed this session");
+module_param_cb(hooks_defend_error, &opensesame_read_int_ops, &opensesame_defend_error, 0444);
+MODULE_PARM_DESC(hooks_defend_error, "Last observer setup error, 0 on success");
+module_param_cb(hooks_defend_watch_ms,
+	&opensesame_read_ulong_ops, &opensesame_defend_watch_ms, 0444);
+module_param_cb(hooks_defend_coming_ms,
+	&opensesame_read_ulong_ops, &opensesame_defend_coming_ms, 0444);
+module_param_cb(hooks_defend_live_ms, &opensesame_read_ulong_ops, &opensesame_defend_live_ms, 0444);
+module_param_cb(hooks_defend_going_ms,
+	&opensesame_read_ulong_ops, &opensesame_defend_going_ms, 0444);
+MODULE_PARM_DESC(hooks_defend_watch_ms, "Observer ready time in milliseconds since boot");
+MODULE_PARM_DESC(hooks_defend_coming_ms, "Last target COMING time in milliseconds since boot");
+MODULE_PARM_DESC(hooks_defend_live_ms, "Last target LIVE time in milliseconds since boot");
+MODULE_PARM_DESC(hooks_defend_going_ms, "Last target GOING time in milliseconds since boot");
+module_param_cb(hooks_defend_session_blocked, &opensesame_session_ops, NULL, 0444);
+MODULE_PARM_DESC(hooks_defend_session_blocked, "Requests marked disabled in the current observer session");
+
 module_param_cb(hooks_defend_seen, &opensesame_seen_ops, NULL, 0444);
-MODULE_PARM_DESC(hooks_defend_seen, "Whether hooks_defend was observed since loading");
+MODULE_PARM_DESC(hooks_defend_seen, "Whether a target module event was observed in the current observer session");
 module_param_cb(hooks_defend_blocked, &opensesame_blocked_ops, NULL, 0444);
 MODULE_PARM_DESC(hooks_defend_blocked, "Registration requests marked disabled, not confirmed registrations");
 module_param_cb(hooks_defend_missed, &opensesame_missed_ops, NULL, 0444);
@@ -443,4 +582,5 @@ module_init(opensesame_init);
 module_exit(opensesame_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("ZRen277353");
+MODULE_VERSION("0.4.1");
 MODULE_DESCRIPTION("OpenSesame: vermagic, CRC and early hooks_defend probe controls");

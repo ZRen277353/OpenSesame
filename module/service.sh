@@ -6,18 +6,29 @@
 MODDIR="${0%/*}"
 . "$MODDIR/common.sh"
 
+# Also record modules loaded externally by SukiSU, even with auto_start off.
+if loaded; then
+	record_runtime_status
+	exit 0
+fi
+
 [ "$(config_get auto_start 0)" = "1" ] || exit 0
 any_feature_enabled || {
 	log "开机自启已开启, 但没有启用任何校验放行开关, 本次跳过"
 	exit 0
 }
-loaded && exit 0
 
 (
 	# 等系统基本就绪再动内核, panic 也发生在开机末尾, 代价最小
 	sleep 20
 
 	acquire_lock || exit 0
+	# An external loader may have finished while this service was waiting.
+	if loaded; then
+		release_lock
+		record_runtime_status
+		exit 0
+	fi
 
 	# 上一轮有 attempt 却没有 stable => 上次加载后未稳定
 	if [ -f "$MODDIR/attempt" ] && [ ! -f "$MODDIR/stable" ]; then
@@ -39,6 +50,7 @@ loaded && exit 0
 	if load_ko; then
 		release_lock
 		log "自动加载成功: $(feature_summary)"
+		record_runtime_status
 		( sleep 60 && touch "$MODDIR/stable" ) &
 	else
 		release_lock

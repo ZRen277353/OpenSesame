@@ -2,7 +2,7 @@
 
 > 芝麻开门 —— vermagic / CRC 放行与 hooks_defend 探针提前监听
 
-> 早期版本由 ZCode / GLM-5.3-Flash 协助开发；v0.4.0 由 Codex 协助更新。
+> 早期版本由 ZCode / GLM-5.3-Flash 协助开发；v0.4.x 由 Codex 协助更新。
 > 设备端实测与验证由项目所有者完成。
 
 <div align="center">
@@ -187,9 +187,16 @@ insmod /path/to/opensesame.ko vermagic=0 crc=0 hooks_defend=0
 
 | 参数 | 含义 |
 |---|---|
-| `hooks_defend_seen` | 本次 OpenSesame 加载以来是否观察到目标模块通知 |
+| `hooks_defend_seen` | 本轮监听是否观察到目标模块通知（重新开启监听会重置） |
 | `hooks_defend_blocked` | 已设置禁用标志的注册请求总数；不代表注册成功数或完整放行成功 |
 | `hooks_defend_missed` | 两个观察探针漏过的回调总数；非零表示覆盖不完整 |
+| `hooks_defend_watching` | 两个观察探针是否已安装 |
+| `hooks_defend_preexisting` | 安装监听时目标是否存在：1 是、0 未找到、-1 无法检查 |
+| `hooks_defend_covered` | 最近一次目标 COMING 通知到达时，观察探针是否已就绪 |
+| `hooks_defend_raced` | 本轮是否观察到初始化窗口覆盖不完整 |
+| `hooks_defend_error` | 最近一次监听安装的错误码；成功为 0 |
+| `hooks_defend_watch_ms` / `hooks_defend_coming_ms` / `hooks_defend_live_ms` / `hooks_defend_going_ms` | 本轮相关事件的开机毫秒时间；尚未记录为 0 |
+| `hooks_defend_session_blocked` | 本轮监听中标记禁用的请求数；累计总数仍由 blocked 给出 |
 
 ```sh
 grep -H . /sys/module/opensesame/parameters/hooks_defend*
@@ -197,6 +204,17 @@ dmesg | grep -E 'opensesame|hooks_defend'
 ```
 
 `seen=1, blocked=0` 不能说明检测已关闭；可能用了其他机制、请求已经禁用，或注册早于观察。
+从 v0.4.1 起，启动监听时用模块 kset 的引用计数接口检查目标是否已经存在，仅记录存在性；
+不会据此访问或补改已安装的厂商探针。存在性检查不是对其他模块加载的原子快照。
+`covered=1` 仅表示 COMING 到达时两个观察探针已准备好，仍需结合 missed、raced 和实际加载结果判断。
+
+WebUI 和 `control.sh status` 会区分等待目标、目标已加载但未覆盖初始化、安装失败、
+初始化竞态、已覆盖但没有处理请求，以及已处理请求。缺少新版参数显示 unknown，不视为 0。
+运行中的 ko 提供独立版本号，避免与管理模块的版本混淆。
+
+服务在发现 ko 已由外部加载器装入后也会保存 `runtime-state.txt` 和相关 `runtime-kernel.log`，
+不依赖管理模块的自动加载开关。也可手动执行 `control.sh snapshot` 保存当前状态。
+这不改变 SukiSU 的加载阶段，也不能把一个较晚的加载动作变成早期加载。
 `hooks_defend=0` 只停止后续拦截，不会恢复已经禁用的厂商探针。
 不保存外部探针指针，因而不会自动调用 enable_kprobe 恢复；建议重启恢复。
 若厂商后续主动调用 enable_kprobe 重新启用，也不在此注册拦截机制的覆盖范围内。
@@ -401,6 +419,19 @@ OpenSesame 本质是"以 root 身份执行 `insmod opensesame-<KMI>.ko`",
 
 ## 排查
 
+出现无效果时，先复现第三方 ko 的加载失败，再执行安装包里的收集器：
+
+```sh
+su -c 'sh /data/adb/modules/opensesame/collect-logs.sh'
+```
+
+独立下载脚本时也可运行 `sh /sdcard/Download/collect-logs.sh`（root shell）。
+压缩包默认写到 `/sdcard/Download`，收集当前参数、已保存的运行快照、SukiSU 的
+`/data/adb/ksu/log/dmesg.log` 及 `dmesg.old.log`、相关日志和能找到的目标 ko。
+脚本不加载/卸载模块、不修改内核参数、不挂载 debugfs、不清理日志。
+用 `--no-module-copy` 可关闭二进制复制，`--module-file /path/to/hooks_defend.ko`
+可指定额外文件。内核日志可能包含设备标识，发回前可自行检查压缩包。
+
 ```bash
 su -c 'dmesg | grep opensesame'        # 模块自身日志
 su -c 'cat /sys/fs/pstore/console-ramoops-0 | tail -c 6000'   # 上次崩溃现场
@@ -457,6 +488,7 @@ open-sesame/
 │   └── uninstall.sh
 ├── scripts/
 │   ├── probe.sh               # 设备侧支持性自测 (符号/vermagic/配置)
+│   ├── collect-logs.sh         # 运行状态 / 保存的开机日志 / 厂商 ko 收集
 │   └── patch_boot.py          # (已废弃的) boot 镜像补丁器, 留档
 └── .github/workflows/build.yml  # ddk 矩阵构建 + 一体包汇总
 ```
