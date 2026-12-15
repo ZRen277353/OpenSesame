@@ -11,6 +11,8 @@ const els = {
 	masterHint: document.getElementById("masterHint"),
 	vermagicSwitch: document.getElementById("vermagicSwitch"),
 	crcSwitch: document.getElementById("crcSwitch"),
+	hooksDefendSwitch: document.getElementById("hooksDefendSwitch"),
+	hooksDefendHint: document.getElementById("hooksDefendHint"),
 	autoStartSwitch: document.getElementById("autoStartSwitch"),
 	autoStartHint: document.getElementById("autoStartHint"),
 	refreshLogsBtn: document.getElementById("refreshLogsBtn"),
@@ -75,6 +77,7 @@ function setBusy(isBusy) {
 	els.toggleBtn.disabled = isBusy;
 	els.vermagicSwitch.disabled = isBusy;
 	els.crcSwitch.disabled = isBusy;
+	els.hooksDefendSwitch.disabled = isBusy;
 	els.autoStartSwitch.disabled = isBusy;
 	els.refreshLogsBtn.disabled = isBusy;
 }
@@ -87,6 +90,9 @@ function featureLabels(data) {
 	if (data.active_crc === "1") {
 		labels.push("CRC");
 	}
+	if (data.active_hooks_defend === "1") {
+		labels.push("hooks_defend 监听");
+	}
 	return labels;
 }
 
@@ -97,6 +103,9 @@ function configuredLabels(data) {
 	}
 	if (data.crc === "1") {
 		labels.push("CRC");
+	}
+	if (data.hooks_defend === "1") {
+		labels.push("hooks_defend");
 	}
 	return labels;
 }
@@ -123,6 +132,21 @@ function applyStatus(data) {
 
 	els.vermagicSwitch.checked = data.vermagic === "1";
 	els.crcSwitch.checked = data.crc === "1";
+	els.hooksDefendSwitch.checked = data.hooks_defend === "1";
+	const blocked = data.hooks_defend_blocked || "0";
+	const missed = data.hooks_defend_missed || "0";
+	let defendHint = "需要先于 hooks_defend 加载";
+	if (state.loaded && data.active_hooks_defend === "1") {
+		defendHint = data.hooks_defend_seen === "1"
+			? `已见目标，已标记禁用 ${blocked} 个探针注册请求`
+			: "等待 hooks_defend 初始化；已加载的目标不会补处理";
+	} else if (blocked !== "0") {
+		defendHint = `监听已关闭；已禁用 ${blocked} 个注册请求，重启可恢复`;
+	}
+	if (missed !== "0") {
+		defendHint += `；漏过 ${missed} 次回调，覆盖不完整`;
+	}
+	els.hooksDefendHint.textContent = defendHint;
 	els.autoStartSwitch.checked = data.auto_start === "1";
 	els.autoStartHint.textContent = data.auto_start === "1" ? "开启" : "关闭";
 }
@@ -198,6 +222,9 @@ els.vermagicSwitch.addEventListener("change", (event) => {
 els.crcSwitch.addEventListener("change", (event) => {
 	void setFlag("crc", event.target.checked, els.crcSwitch);
 });
+els.hooksDefendSwitch.addEventListener("change", (event) => {
+	void setFlag("hooks_defend", event.target.checked, els.hooksDefendSwitch);
+});
 els.autoStartSwitch.addEventListener("change", (event) => {
 	void setFlag("auto_start", event.target.checked, els.autoStartSwitch);
 });
@@ -212,8 +239,8 @@ document.addEventListener("visibilitychange", () => {
 });
 
 window.setInterval(() => {
-	if (!document.hidden) {
-		void refreshLogs().catch(() => {});
+	if (!document.hidden && !state.busy) {
+		void Promise.all([refreshStatus(), refreshLogs()]).catch(() => {});
 	}
 }, 5000);
 

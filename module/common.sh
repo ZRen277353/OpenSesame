@@ -44,10 +44,16 @@ log() {
 	trim_log
 }
 
+config_default() {
+	case "$1" in
+		vermagic|crc|hooks_defend) echo 1 ;;
+		*) echo 0 ;;
+	esac
+}
+
 config_get() {
 	key="$1"
-	default="$2"
-	[ -n "$default" ] || default=0
+	default="${2:-$(config_default "$key")}"
 	value=$(sed -n "s/^${key}=//p" "$CONFIG_FILE" 2>/dev/null | tail -n 1)
 	case "$value" in
 		0|1) echo "$value" ;;
@@ -58,17 +64,21 @@ config_get() {
 config_set() {
 	key="$1"
 	value="$2"
+	case "$key" in
+		vermagic|crc|hooks_defend|auto_start) ;;
+		*) log "未知配置: $key"; return 1 ;;
+	esac
 	case "$value" in
 		0|1) ;;
 		*) log "配置值无效: $key=$value"; return 1 ;;
 	esac
 	tmp="$CONFIG_FILE.tmp.$$"
 	{
-		for k in vermagic crc auto_start; do
+		for k in vermagic crc hooks_defend auto_start; do
 			if [ "$k" = "$key" ]; then
 				echo "$k=$value"
 			else
-				echo "$k=$(config_get "$k" 0)"
+				echo "$k=$(config_get "$k")"
 			fi
 		done
 	} > "$tmp" || return 1
@@ -76,25 +86,36 @@ config_set() {
 }
 
 any_feature_enabled() {
-	[ "$(config_get vermagic 0)" = "1" ] || [ "$(config_get crc 0)" = "1" ]
+	[ "$(config_get vermagic)" = "1" ] ||
+		[ "$(config_get crc)" = "1" ] ||
+		[ "$(config_get hooks_defend)" = "1" ]
 }
 
 feature_args() {
-	args=""
-	[ "$(config_get vermagic 0)" = "1" ] && args="$args vermagic=1"
-	[ "$(config_get crc 0)" = "1" ] && args="$args crc=1"
-	printf '%s' "$args"
+	# Always pass all switches: omitted ko parameters now default to enabled.
+	printf 'vermagic=%s crc=%s hooks_defend=%s' \
+		"$(config_get vermagic)" "$(config_get crc)" "$(config_get hooks_defend)"
 }
 
 feature_summary() {
 	summary=""
-	[ "$(config_get vermagic 0)" = "1" ] && summary="vermagic"
-	if [ "$(config_get crc 0)" = "1" ]; then
-		[ -n "$summary" ] && summary="$summary + "
-		summary="${summary}CRC"
-	fi
+	for feature in vermagic crc hooks_defend; do
+		[ "$(config_get "$feature")" = "1" ] || continue
+		[ -z "$summary" ] || summary="$summary + "
+		summary="$summary$feature"
+	done
 	[ -n "$summary" ] || summary="无"
 	printf '%s' "$summary"
+}
+
+module_counter() {
+	name="$1"
+	loaded || { echo 0; return 0; }
+	value=$(cat "/sys/module/$MODNAME/parameters/$name" 2>/dev/null | tr -d '\r\n')
+	case "$value" in
+		''|*[!0-9]*) echo 0 ;;
+		*) echo "$value" ;;
+	esac
 }
 
 active_feature() {
@@ -205,11 +226,27 @@ rewrite_ko_vermagic() {
 	fi
 	# 写入: 设备串 + NUL 填满原串长度 (含原结尾的 NUL)
 	{ printf '%s' "$v"; $BB dd if=/dev/zero bs=1 count=$(( oldlen - ${#v} + 1 )) 2>/dev/null; } |
-		$BB dd of="$KO" bs=1 seek=$off conv=notrunc 2>/dev/null
+		$BB dd of="$KO" bs=1 seek=$off conv=notrunc 2>/dev/null || {
+			log "vermagic 回写失败: $KO"
+			return 1
+		}
 	log "vermagic 已回写: $v"
 }
 
-# 加载: 选 ko -> 先直接试; vermagic 失败则 学习 -> 回写 -> 重试
+# Prepare the selected ko for a separate early loader, without executing insmod.
+prepare_ko() {
+	local v
+	select_ko || return 1
+	v=$(device_vermagic) || {
+		log "拿不到设备 vermagic, 无法准备早期加载 ko"
+		return 1
+	}
+	rewrite_ko_vermagic "$v" || return 1
+	log "早期加载 ko 已准备: $KO"
+	log "复制到 SukiSU Nova 指定的早期加载位置, 省略参数即请求全部启用"
+}
+
+# 加载: 选 ko -> 先直接试; 失败则学习 vermagic -> 回写 -> 重试
 load_ko() {
 	local v args
 	if ! any_feature_enabled; then

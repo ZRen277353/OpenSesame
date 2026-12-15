@@ -6,7 +6,7 @@ MODDIR="${0%/*}"
 . "$MODDIR/common.sh"
 
 usage() {
-	echo "usage: control.sh {status|start|stop|toggle|set <key> <0|1>|logs|clearlog}"
+	echo "usage: control.sh {status|prepare|start|stop|toggle|set <key> <0|1>|logs|clearlog}"
 }
 
 status_output() {
@@ -14,11 +14,16 @@ status_output() {
 	if any_feature_enabled; then any_feature=1; else any_feature=0; fi
 
 	echo "loaded=$loaded_value"
-	echo "vermagic=$(config_get vermagic 0)"
-	echo "crc=$(config_get crc 0)"
+	echo "vermagic=$(config_get vermagic)"
+	echo "crc=$(config_get crc)"
+	echo "hooks_defend=$(config_get hooks_defend)"
 	echo "auto_start=$(config_get auto_start 0)"
 	echo "active_vermagic=$(active_feature vermagic)"
 	echo "active_crc=$(active_feature crc)"
+	echo "active_hooks_defend=$(active_feature hooks_defend)"
+	echo "hooks_defend_seen=$(active_feature hooks_defend_seen)"
+	echo "hooks_defend_blocked=$(module_counter hooks_defend_blocked)"
+	echo "hooks_defend_missed=$(module_counter hooks_defend_missed)"
 	echo "any_feature=$any_feature"
 	echo "kernel=$(uname -r)"
 	echo "module_dir=$MODDIR"
@@ -30,7 +35,7 @@ start_module() {
 		return 0
 	fi
 	if ! any_feature_enabled; then
-		log "没有启用任何校验放行开关, 请先在 WebUI 中打开 vermagic 或 CRC"
+		log "没有启用任何校验放行开关, 请先在 WebUI 中打开一个功能"
 		return 1
 	fi
 
@@ -61,7 +66,7 @@ stop_module() {
 		log "卸载失败, 请查看内核日志"
 		return 1
 	fi
-	log "已卸载, 内核补丁已还原"
+	log "已卸载, vermagic / CRC 已还原；已禁用的 hooks_defend 探针需重启或由所属模块重新注册恢复"
 	return 0
 }
 
@@ -80,8 +85,12 @@ logs_output() {
 set_flag() {
 	key="$1"
 	value="$2"
+	case "$value" in
+		0|1) ;;
+		*) log "配置值无效: $key=$value"; return 1 ;;
+	esac
 	case "$key" in
-		vermagic|crc)
+		vermagic|crc|hooks_defend)
 			if loaded; then
 				write_feature "$key" "$value" || return 1
 			fi
@@ -107,6 +116,13 @@ set_flag() {
 case "$1" in
 	status)
 		status_output
+		;;
+	prepare)
+		acquire_lock || exit 1
+		prepare_ko
+		prepare_result=$?
+		release_lock
+		exit "$prepare_result"
 		;;
 	start)
 		start_module

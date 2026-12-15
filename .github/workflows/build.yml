@@ -7,11 +7,23 @@ name: Build OpenSesame
 on:
   push:
     branches: [ main ]
-    paths: [ 'kernel/**', 'module/**', 'scripts/**', '.github/workflows/**' ]
+    paths: [ 'kernel/**', 'module/**', 'scripts/**', 'tests/**', '.github/workflows/**' ]
   workflow_dispatch:
 
 jobs:
+  validate:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: 验证加载参数和 ko 准备流程
+        run: python3 -m unittest discover -s tests -v
+      - name: 检查脚本语法
+        run: |
+          for script in module/*.sh scripts/*.sh; do sh -n "$script"; done
+          node --check module/webroot/app.js
+
   build:
+    needs: validate
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false

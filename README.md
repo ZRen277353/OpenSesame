@@ -1,9 +1,8 @@
 # OpenSesame
 
-> 芝麻开门 —— 可开关放行 vermagic / 符号 CRC 校验, 让不匹配的内核驱动直接 insmod
+> 芝麻开门 —— vermagic / CRC 放行与 hooks_defend 探针提前监听
 
-> 🤖 **本项目全程由 ZCode (AI 编码代理, 模型 GLM-5.3-Flash) 完成** —— 包括内核
-> 模块代码、SakiSU 模块脚本、CI 工作流、各 KMI 适配、崩溃取证分析与本 README;
+> 早期版本由 ZCode / GLM-5.3-Flash 协助开发；v0.4.0 由 Codex 协助更新。
 > 设备端实测与验证由项目所有者完成。
 
 <div align="center">
@@ -12,18 +11,23 @@
   <sub>猫娘计数板 · 本页面被打开的次数</sub>
 </div>
 
-一个 SakiSU / KernelSU 模块: 提供两个默认关闭、可独立控制的 kretprobe 开关。
-打开 `vermagic` 后, 内核 `same_magic()` 返回值恒为 true; 打开 `crc` 后,
-`check_version()` 也恒为成功。两者都关闭时模块只是空载, 不改变内核行为。
-模块内置 WebUI, 可控制两个校验开关、开机自启并查看运行日志。
+一个 SukiSU / KernelSU 模块，提供三个可独立控制的功能：
 
-- **可选择**: `vermagic` 与符号 CRC 两个开关独立控制, 默认全关, WebUI 手动开启;
-- **全局**: 开启后放行的是内核校验逻辑本身, 对之后 insmod 的模块生效, 无需逐个适配;
-- **热修补**: 不刷任何分区, 不改 boot 镜像, 全部效果 RAM-only, 重启即归零;
-- **可撤除**: 卸载 = `rmmod`, kprobe 注销 + 入口指令由框架自动还原, 无残留;
-- **多 KMI**: CI 矩阵预编译 android14-6.1 / android13-5.15 / android14-5.15 /
-  android15-6.6, 设备端按 `uname -r` 自动选择 (SakiSU 式自动适配);
-- **防 bootloop**: 默认不自动加载, 带熔断, 最坏情况是循环重启而不是砖。
+| 参数 | 默认值 | 作用 |
+|---|---|---|
+| `vermagic` | 1 | 让 `same_magic()` 返回成功 |
+| `crc` | 1 | 让 `check_version()` 返回成功 |
+| `hooks_defend` | 1 | 提前监听并将属于 `hooks_defend` 的新 kprobe/kretprobe 注册请求标记为禁用 |
+
+直接 `insmod opensesame.ko` 时，省略的功能参数均按 1 处理；单项传 0 可关闭。
+WebUI 与加载脚本会显式传入三个开关，保留已保存的 0。`auto_start` 仍默认 0：
+安装模块包本身不会执行 insmod。
+
+- **独立开关**：参数、WebUI 和配置文件控制三个功能；某项初始化失败会记录错误并关闭该项，其他成功的功能继续工作；全部请求的功能均失败时加载报错。
+- **提前监听**：由 SukiSU Nova 单独提前加载 ko 后，等待 `hooks_defend` 初始化。只支持下文列出的 kprobe 注册机制，厂商模块尚未实机验证。
+- **恢复边界**：vermagic / CRC 可动态恢复；已标记禁用的厂商探针不会在关闭监听或卸载 OpenSesame 时自动恢复，重启恢复原启动流程。
+- **多 KMI**：GitHub Actions 构建 android14-6.1 / android13-5.15 / android14-5.15 / android15-6.6，模块包按 `uname -r` 选择 ko。
+- **开机自启**：普通 `service.sh` 较晚运行且带原有熔断；SukiSU Nova 的独立提前加载不经过该脚本，也不受其熔断保护。
 
 ## 目录
 
@@ -31,11 +35,12 @@
 - [演进历程: 这个模块是怎么一步步做出来的](#演进历程-这个模块是怎么一步步做出来的)
 - [实战状态](#实战状态)
 - [支持范围与 KMI 自动适配](#支持范围与-kmi-自动适配)
+- [hooks_defend 提前加载](#hooks_defend-提前加载)
 - [使用方法](#使用方法)
 - [免解锁 (漏洞 root) 设备适用性](#免解锁-漏洞-root-设备适用性)
 - [防 bootloop 设计](#防-bootloop-设计)
 - [排查](#排查)
-- [封号风险与安全边界](#封号风险与安全边界)
+- [行为与恢复边界](#行为与恢复边界)
 - [已知限制](#已知限制)
 - [致谢](#致谢)
 
@@ -71,8 +76,8 @@ same_magic() -> false
     -> insmod 报 "Exec format error"
 ```
 
-OpenSesame 默认不动这些返回值。手动打开 `vermagic` 后让 `same_magic()`
-恒为 true; 手动打开 `crc` 后让 `check_version()` 恒为成功。
+v0.4.0 起，`vermagic` 与 `crc` 默认开启；显式传 0 可保留对应原始校验。
+默认值只影响 OpenSesame 加载后的行为，不能帮助它自身通过加载前的检查。
 
 ### kretprobe 如何全局放行 (寄存器级细节)
 
@@ -93,8 +98,8 @@ OpenSesame 默认不动这些返回值。手动打开 `vermagic` 后让 `same_ma
 - 返回 handler 只做一件事: `regs->regs[0] = 1`。arm64 的
   `__kretprobe_trampoline` 从 handler 看到的**同一份 pt_regs** 恢复
   x0-x30, 因此调用方读到的返回值恒为 true;
-- 对内核其余部分零感知: 不 hook 系统调用, 不改 LSM, 不碰任何进程;
-- `rmmod` 后 kprobe 注销, 入口指令由 kprobes 框架自动还原, 一切如初。
+- 这两项功能只处理校验函数的返回值，不修改进程内存或 LSM;
+- `rmmod` 后这两项 kretprobe 注销，校验函数恢复；`hooks_defend` 的恢复边界见下文。
 
 **为什么不选别的方案:**
 
@@ -126,16 +131,75 @@ OpenSesame 默认不动这些返回值。手动打开 `vermagic` 后让 `same_ma
    —— 同一套 GKI config + 工具链, 与 GKI/厂商内核天然对齐。v0.1.x 连续
    崩内核的根因就是这里, 见演进历程第 5 步。
 
-### 安全边界: 两个校验开关
+### ABI 边界
 
-两个开关都默认关闭, WebUI 中手动开启:
+vermagic 与符号 CRC 放行都不会修复 ABI 或结构体布局不兼容。
+从 v0.4.0 起两项按需求默认开启；需要保留检查时显式传
+`vermagic=0` / `crc=0`。第三方 ko 仍可能因签名、LSM、缺少符号等其他原因被拒绝。
 
-- vermagic 只是版本字符串约定, 放行无实质风险;
-- CRC 是每个符号真实的 ABI 指纹, 放行后布局不兼容的驱动也能进入内核,
-  轻则报错重则崩内核。除非你明确知道驱动可与当前内核 ABI 共存, 否则保持
-  CRC 开关关闭;
-- 关闭 `crc` 时, 不兼容的驱动仍会被干净地拒绝
-  (`disagrees about version of symbol`)。
+## hooks_defend 提前加载
+
+本功能是针对“厂商模块通过 kprobe / kretprobe 拦截模块加载”的实现，
+并未拿到当前 OriginOS 固件中的 `hooks_defend.ko`，因此不能保证适用于每个系统版本。
+如果厂商使用 ftrace、inline hook、LSM、独立签名校验，或已经完成注册，此功能不会补处理。
+
+实现顺序：
+
+1. OpenSesame 注册模块通知和 `register_kprobe` / `register_kretprobe` 的入口观察探针。
+2. 收到名称严格等于 `hooks_defend` 的 COMING 通知后，复制该模块的代码和数据地址范围。
+   通知回调不调用探针注册/注销/禁用 API，也不保留外部 module 指针。
+3. 新探针请求的结构体或处理函数属于这些范围时，在原注册函数执行前设置
+   `KPROBE_FLAG_DISABLED`。这是内核注册 API 接受的标志；聚合探针由内核正常处理。
+   **处理范围是该模块所属的全部 kprobe/kretprobe 请求，并不限于某个 insmod 函数。**
+4. 回调只改待注册探针标志和计数，日志异步输出。不会遍历私有探针链表、调用
+   `kallsyms_lookup_name` 或修改 PC。LIVE 时移除 init 地址范围，GOING 时清空所有范围。
+5. 关闭监听时先阻止新处理，再注销通知和观察探针，最后同步取消日志工作。
+
+注册语义参考 [Linux v6.1 kernel/kprobes.c](https://github.com/torvalds/linux/blob/v6.1/kernel/kprobes.c)
+和 [Kprobes 文档](https://docs.kernel.org/trace/kprobes.html)。6.1 使用
+`core_layout` / `init_layout`；6.4 起按 `mod->mem[]` 编译。
+
+### 交给 SukiSU Nova 独立提前加载
+
+先安装对应 KMI 的模块包，然后在设备 root shell 执行：
+
+```sh
+sh /data/adb/modules/opensesame/control.sh prepare
+```
+
+命令按设备 KMI 选择 ko，并用设备 vendor 模块的 vermagic 原位适配，**不执行 insmod**。
+它会输出准备好的 ko 绝对路径。将该文件复制到你在 SukiSU Nova 中配置的独立提前加载位置，
+保证 OpenSesame 初始化完成后才开始初始化 `hooks_defend`。
+不要把通用 CI ko 未经适配就当成适配设备的文件；匹配 vermagic 也不保证其他 ABI 条件满足。
+
+加载参数示例：
+
+```sh
+# 省略参数：请求开启三项功能
+insmod /path/to/opensesame.ko
+# 仅请求 hooks_defend 提前监听
+insmod /path/to/opensesame.ko vermagic=0 crc=0 hooks_defend=1
+# 三项均关闭，加载为空载模块
+insmod /path/to/opensesame.ko vermagic=0 crc=0 hooks_defend=0
+```
+
+内核只读状态参数：
+
+| 参数 | 含义 |
+|---|---|
+| `hooks_defend_seen` | 本次 OpenSesame 加载以来是否观察到目标模块通知 |
+| `hooks_defend_blocked` | 已设置禁用标志的注册请求总数；不代表注册成功数或完整放行成功 |
+| `hooks_defend_missed` | 两个观察探针漏过的回调总数；非零表示覆盖不完整 |
+
+```sh
+grep -H . /sys/module/opensesame/parameters/hooks_defend*
+dmesg | grep -E 'opensesame|hooks_defend'
+```
+
+`seen=1, blocked=0` 不能说明检测已关闭；可能用了其他机制、请求已经禁用，或注册早于观察。
+`hooks_defend=0` 只停止后续拦截，不会恢复已经禁用的厂商探针。
+不保存外部探针指针，因而不会自动调用 enable_kprobe 恢复；建议重启恢复。
+若厂商后续主动调用 enable_kprobe 重新启用，也不在此注册拦截机制的覆盖范围内。
 
 ## 演进历程: 这个模块是怎么一步步做出来的
 
@@ -265,6 +329,8 @@ ddk 构建的 this_module 重定位 (init@0x170, exit@0x3d8) 与 vivo 内核
 
 ## 实战状态
 
+以下是旧版 vermagic 功能的历史设备记录，不代表 v0.4.0 的 hooks_defend 功能已经验证。
+
 | 设备 | 内核 | 状态 |
 |---|---|---|
 | vivo PD2339M / iQOO Neo9S Pro (MT6989) | 6.1.124-android14-11-maybe-dirty | 模块加载成功, 为 6.1.159 GKI 编译的闭源驱动成功加载 |
@@ -286,8 +352,9 @@ ddk 构建的 this_module 重定位 (init@0x170, exit@0x3d8) 与 vivo 内核
 | android12-5.10 / android13-5.10 / android16-6.12 | ddk 支持, 未纳入矩阵, 需要时在 workflow 里追加 |
 
 前提: 内核启用 CONFIG_KPROBES, 且 kallsyms 保留对应目标符号。
-`vermagic` 需要 `same_magic`, `crc` 需要 `check_version`; 若目标函数被
-编译器内联, 对应开关会拒绝开启。不确定请跑探测脚本:
+`vermagic` 需要 `same_magic`，`crc` 需要 `check_version`，`hooks_defend`
+需要模块通知以及可探测的 `register_kprobe` / `register_kretprobe`。若符号被内联
+或禁止探测，对应功能会记录失败并关闭；其他成功的功能仍可使用。不确定请跑探测脚本:
 
 ```bash
 adb push scripts/probe.sh /data/local/tmp/
@@ -296,18 +363,14 @@ adb shell "su -c 'sh /data/local/tmp/probe.sh'"
 
 ## 使用方法
 
-1. **禁止本地编译**: push 到 `main` 后 GitHub Actions 自动矩阵构建
-   (或手动 workflow_dispatch), 从产物/Release 下载:
-   - `OpenSesame-all-kmi` —— 全 KMI 一体包 (推荐, 装哪个机型都行);
-   - `OpenSesame-<kmi>` —— 单 KMI 包, 须与设备 KMI 一致
-     (两种包布局 v0.2.1 起均支持自动选择);
-2. SakiSU / KernelSU 管理器安装;
-3. **安装后两个校验开关和开机自启默认全关**。进入模块 WebUI:
-   - `vermagic 校验放行`: 放行 vermagic 不匹配;
-   - `符号 CRC 校验放行`: 放行 `check_version()` 的 CRC 不匹配;
-   - `开机自动加载`: 下次开机自动应用当前已打开的两个校验开关;
-4. 点 WebUI 的「加载模块」或管理器里的「操作」按钮应用当前开关;
-5. 加载成功后, 直接跑你的驱动安装脚本即可。
+1. **所有内核构建只在 GitHub Actions 进行**：push 到 `main` 或手动 workflow_dispatch。
+   下载 `OpenSesame-all-kmi` 一体包或与设备匹配的 `OpenSesame-<kmi>` 单 KMI 包。
+2. 在 SukiSU / KernelSU 管理器安装。三项功能默认开启，开机自启默认关闭。
+3. WebUI 可设置 vermagic、CRC 和 hooks_defend，再点「加载模块」应用。
+   脚本对三个开关都传入明确的 0/1；配置文件已有的 0 会保留。
+4. `hooks_defend` 需要提前加载时，按上节使用 `control.sh prepare` 准备 ko，
+   由 SukiSU Nova 单独管理加载时机。普通 WebUI 加载不会追溯处理已存在的探针。
+5. 在 WebUI 查看活动参数、目标模块观察状态、注册处理计数和内核日志。
 
 ## 免解锁 (漏洞 root) 设备适用性
 
@@ -329,13 +392,12 @@ OpenSesame 本质是"以 root 身份执行 `insmod opensesame-<KMI>.ko`",
 
 ## 防 bootloop 设计
 
-内核交互全部为 RAM-only (kretprobe 钩子), 重启即归零, 最坏情况是循环
-重启而不是砖。四道保险:
+普通模块包的 `service.sh` 仍默认不自动加载，开启后延迟 20 秒执行。
+连续两次留下未稳定加载标记会跳过后续自动加载；脚本加载流程使用并发锁。
+这是原有脚本的尽力保护，不等于保证系统可恢复。
 
-1. 默认不自动加载, 验证后再打开 WebUI 的开机自启;
-2. 自动加载发生在开机末尾 (service.sh + 20s 延迟);
-3. 熔断: 连续 2 次"加载后 60 秒内系统未稳定"就拒绝自动加载;
-4. 加载流程持并发锁, 杜绝双脚本竞争 (曾实测导致 mod_sysfs_setup 崩溃)。
+**SukiSU Nova 的独立提前加载不经过该脚本，其加载顺序和失败处理由外部加载器负责。**
+内核功能只作用于当前运行的内核，不写 boot 或系统分区。
 
 ## 排查
 
@@ -346,10 +408,9 @@ su -c 'cat /sys/fs/pstore/console-ramoops-0 | tail -c 6000'   # 上次崩溃现�
 
 常见失败:
 
-- `same_magic 放行开关开启失败` = 内核把 same_magic 内联了 (vermagic
-  开关不可用);
-- `CRC 放行开关开启失败` = 内核没有可 hook 的 check_version 符号 (CRC
-  开关不可用);
+- `vermagic unavailable` = 检查 same_magic 是否存在、是否被内联或禁止探测;
+- `CRC unavailable` = 检查 check_version 符号与 kretprobe 支持;
+- `hooks_defend disabled after initialization error` = 观察探针或模块通知注册失败，查看 errno;
 - `disagrees about version of symbol` = CRC 开关未打开, 驱动 ABI 与内核
   不兼容, 被内核正确拦截;
 - `模块目录里找不到 ko 文件` = 装了 v0.2.0 及更早的**单 KMI 包**
@@ -358,33 +419,15 @@ su -c 'cat /sys/fs/pstore/console-ramoops-0 | tail -c 6000'   # 上次崩溃现�
 - `没有适配本机内核 (...) 的 KMI` = uname -r 未匹配任何 KMI 模式,
   到仓库用 CI 构建对应 KMI 的模块包。
 
-## 封号风险与安全边界
+## 行为与恢复边界
 
-对"会不会导致游戏封号 / 动内存 / 有残留"的诚实回答:
+vermagic / CRC 的 kretprobe 返回处理函数只改返回寄存器。
+hooks_defend 观察探针只修改归属已匹配厂商模块的待注册探针 flags。
+模块通知复制地址范围，异步工作输出日志；不会扫描或修改用户进程内存。
 
-**动了什么内存**: 模块加载后只按开关在内核的 `same_magic()` /
-`check_version()` 入口挂 kretprobe, 返回时改写寄存器 x0。不扫描、不读写
-任何进程的内存 (包括游戏), 不 hook 系统调用, 不改 LSM。唯一涉及内核
-内存的是 kprobes 框架自己在函数入口放的断点指令 (标准框架行为),
-`rmmod` 时由框架自动还原。
-
-**残留**: 内核侧 rmmod 即归零 (kprobe 注销 + 指令还原), 重启更是物理
-归零 (RAM-only)。磁盘侧全部文件都在 `/data/adb/modules/opensesame/`,
-不写 /system、/vendor、boot 等任何系统分区 —— 本项目从设计上就从未
-刷过任何分区。应用数据不读不写。
-
-**封号风险排序** (反作弊查的是"这台手机是否 root"):
-
-1. root 环境本身 (SakiSU/KernelSU 的 su、管理器、/data/adb) —— 最大头,
-   与本模块无关, 装不装 OpenSesame 这些特征都在;
-2. 你加载的闭源驱动 —— 它们是插进内核的第三方模块, 闭源且安全性无从
-   审计, 风险自担;
-3. OpenSesame 本身 —— 加载期间 /proc/modules 多一个模块 + 一个或两个
-   kprobe, 普通应用因 SELinux 限制读不到 /proc/modules, 且卸载即消失。
-
-对封号敏感的游戏, 不放心就在进游戏前把模块开关切到卸载并 rmmod 掉
-已加载的驱动 (无需重启)。无法承诺任何反作弊检测结果 —— 这是对抗性
-问题, 但"随时可完全撤除、无持久化、不碰游戏"这三点由代码和机制保证。
+卸载会移除 OpenSesame 自己的探针并恢复 vermagic / CRC 的原始检查，
+但不自动恢复已经禁用的厂商探针，也不会卸载其他已加载的驱动。
+重启会重新执行系统原始加载流程。模块不会隐藏自身，不能保证任何第三方软件的检测结果。
 
 ## 已知限制
 
@@ -401,13 +444,13 @@ su -c 'cat /sys/fs/pstore/console-ramoops-0 | tail -c 6000'   # 上次崩溃现�
 ```
 open-sesame/
 ├── kernel/                    # 内核补丁模块源码 (ddk 云端矩阵构建)
-│   ├── opensesame.c           # kretprobe 实现 (全部逻辑不到 100 行)
+│   ├── opensesame.c           # 校验返回控制 / hooks_defend 提前观察 / 状态参数
 │   └── Makefile
 ├── module/                    # SakiSU/KernelSU 模块
 │   ├── module.prop
 │   ├── customize.sh           # 安装脚本 (arm64 检查)
 │   ├── common.sh              # 配置读写 / KMI 识别 / vermagic 学习回写 / 加载
-│   ├── control.sh             # WebUI 控制入口: 状态 / 开关 / 加载 / 日志
+│   ├── control.sh             # 状态 / 开关 / 加载 / ko 准备 / 日志
 │   ├── action.sh              # 「操作」按钮: 手动加载/卸载
 │   ├── service.sh             # 开机自动加载 (默认关, 带熔断)
 │   ├── webroot/               # KernelSU 模块 WebUI

@@ -1,3 +1,19 @@
+# OpenSesame v0.4.0 更新报告
+
+- 新增 `hooks_defend` 开关：必须提前加载，通过模块通知识别目标所属内存，将其新 kprobe/kretprobe 注册请求标记禁用；不遍历私有探针表或保存外部探针指针。
+- `vermagic`、`crc`、`hooks_defend` 省略参数时默认开启；脚本显式传入全部 0/1，保留关闭设置。
+- WebUI 新增目标观察、处理请求计数和漏回调提示。开机自启仍默认关闭。
+- 新增 `control.sh prepare`：只选择和适配 ko，不执行 insmod，供 SukiSU Nova 独立提前加载。
+- 某项缺少符号时关闭该项并保留成功功能；全部请求功能都失败时才拒绝加载。
+- 修复探针关闭后再打开时，已解析地址与 symbol_name 冲突的问题。
+- CI 增加脚本集成验证，继续在四个 GKI KMI 上编译和打包。
+
+此版本针对 kprobe 注册机制实现。尚未取得 OriginOS 厂商 `hooks_defend.ko` 或进行设备实测，不能据此宣称所有系统版本的模块加载限制已解除。ftrace、inline hook、LSM、已完成的注册和后续显式 enable_kprobe 不在覆盖范围内。关闭监听/卸载不会恢复已禁用的厂商探针，重启恢复。
+
+普通 service.sh 的延迟加载与熔断不适用于 SukiSU Nova 的独立提前加载。
+
+---
+
 # OpenSesame v0.3.0 更新报告
 
 > 芝麻开门: 可开关放行 `vermagic` 与符号 CRC 校验, 增加 KernelSU / SakiSU WebUI 控制。

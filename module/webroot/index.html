@@ -41,6 +41,13 @@
 					</span>
 					<input id="crcSwitch" type="checkbox">
 				</label>
+				<label class="switch-row">
+					<span>
+						<strong>hooks_defend 探针拦截</strong>
+						<small id="hooksDefendHint">需要先于 hooks_defend 加载</small>
+					</span>
+					<input id="hooksDefendSwitch" type="checkbox">
+				</label>
 			</div>
 		</section>
 
@@ -51,6 +58,7 @@
 					<span>
 						<strong>开机自动加载</strong>
 						<small id="autoStartHint">关闭</small>
+						<small>较晚加载；hooks_defend 提前加载请在 SukiSU Nova 设置</small>
 					</span>
 					<input id="autoStartSwitch" type="checkbox">
 				</label>
